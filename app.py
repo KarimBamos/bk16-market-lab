@@ -7,6 +7,8 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
+from sklearn.calibration import CalibratedClassifierCV
+from sklearn.model_selection import TimeSeriesSplit
 from sklearn.preprocessing import StandardScaler, label_binarize
 from sklearn.pipeline import make_pipeline
 from sklearn.metrics import accuracy_score, log_loss, roc_curve, auc
@@ -21,8 +23,7 @@ st.set_page_config(
     initial_sidebar_state="expanded"
 )
 
-# --- DESIGN INSTITUTIONNEL (CSS PRO & ÉLÉMENTS FIXES) ---
-# --- DESIGN INSTITUTIONNEL (CSS PRO & ÉLÉMENTS FIXES) ---
+## --- DESIGN INSTITUTIONNEL (CSS PRO & ÉLÉMENTS FIXES) ---
 st.markdown("""
 <style>
     /* Forcer le fond sombre institutionnel sur toute l'application */
@@ -65,8 +66,8 @@ st.markdown("""
     .fixed-ticker {
         position: fixed;
         top: 0;
-        left: 12.5rem; /* Aligné exactement après la largeur par défaut de la barre latérale */
-        width: calc(100% - 12.5rem); /* Réduit la largeur totale pour compenser */
+        left: 16rem; /* Aligné exactement après la largeur par défaut de la barre latérale */
+        width: calc(100% - 16rem); /* Réduit la largeur totale pour compenser */
         background-color: #111827;
         border-bottom: 2px solid #38bdf8;
         border-left: 1px solid #1e293b; /* Petite bordure esthétique pour la jointure */
@@ -125,6 +126,14 @@ st.markdown("""
         font-size: 0.78rem;
         color: #64748b;
         margin-top: 6px;
+    }
+    .verdict-box {
+        background: linear-gradient(145deg, #131c31 0%, #0f1626 100%);
+        border: 1px solid #1e293b;
+        border-left: 5px solid #38bdf8;
+        border-radius: 10px;
+        padding: 14px 18px;
+        margin-bottom: 16px;
     }
     .section-header {
         border-left: 4px solid #38bdf8;
@@ -261,6 +270,14 @@ with st.sidebar:
         tf_config = TIMEFRAMES[tf_label]
         
         horizon = st.slider("Horizon de prédiction futur (bougies)", min_value=1, max_value=10, value=1)
+
+        st.markdown("---")
+        st.markdown("### 🎯 Calibration & Haute Confiance")
+        use_atr_dynamic = st.checkbox("Barrière dynamique ATR × √Horizon", value=True)
+        atr_k = st.slider("Multiplicateur ATR (k)", min_value=0.8, max_value=1.5, value=1.0, step=0.05, disabled=not use_atr_dynamic)
+        use_calibrated_probs = st.checkbox("Calibration Probabiliste (Sigmoid)", value=True)
+        conf_threshold = st.slider("Seuil de confiance minimum (%)", min_value=40, max_value=80, value=55) / 100.0
+        margin_threshold = st.slider("Écart minimum vs 2e scénario (%)", min_value=5, max_value=30, value=12) / 100.0
         
         st.markdown("---")
         if st.button("🔄 Actualiser les prix en direct", use_container_width=True):
@@ -307,7 +324,7 @@ def fetch_macro_data():
         }, index=dates)
     return macro
 
-def build_features(df_price, df_macro, target_horizon, base_threshold, ma_fast, ma_slow):
+def build_features(df_price, df_macro, target_horizon, base_threshold, ma_fast, ma_slow, use_atr=True, k_atr=1.0):
     df_macro_reindexed = df_macro.reindex(df_price.index, method='ffill').bfill()
     df = df_price.join(df_macro_reindexed)
     
@@ -346,7 +363,13 @@ def build_features(df_price, df_macro, target_horizon, base_threshold, ma_fast, 
     else:
         df['OBV'] = (np.sign(df['Close'].diff()) * 1000.0).fillna(0).cumsum()
 
-    # 2. Indicateurs Fondamentaux & Macro Avancés (avec transformations en variation/glissement)
+    # 2. Variables d'Interaction & de Régime (Technique x Volatilité)
+    df['Ret_Vol_Norm'] = df['Returns'] / (df['ATR'] + 1e-9)
+    df['MACD_Vol_Norm'] = df['MACD'] / (df['ATR'] + 1e-9)
+    df['Trend_Spread_Norm'] = ((df['MA_Fast'] - df['MA_Slow']) / (df['Close'] + 1e-9)) / (df['ATR'] + 1e-9)
+    df['Vol_Regime'] = df['ATR'] / (df['ATR'].rolling(ma_slow).mean() + 1e-9)
+
+    # 3. Indicateurs Fondamentaux & Macro Avancés (sans fuite temporelle)
     df['Fed_Rate'] = df['FEDFUNDS']
     df['Yield_10Y'] = df['DGS10']
     df['Yield_Spread'] = df['DGS10'] - df['FEDFUNDS']
@@ -358,13 +381,21 @@ def build_features(df_price, df_macro, target_horizon, base_threshold, ma_fast, 
     df['Core_PCE'] = df['PCEPI'].pct_change(12).bfill() * 100
     df['NFP_Change'] = df['PAYEMS'].diff(1).bfill()
 
-    scaled_threshold = base_threshold * np.sqrt(target_horizon)
+    # 4. Seuil adaptatif à la volatilité réelle (ATR) ou fixe
+    if use_atr:
+        atr_thresh_series = k_atr * df['ATR'] * np.sqrt(target_horizon)
+        # Plancher minimal de sécurité basé sur le timeframe
+        dynamic_thresh_series = np.maximum(atr_thresh_series, base_threshold * 0.5 * np.sqrt(target_horizon))
+        scaled_threshold = float(dynamic_thresh_series.iloc[-1])
+    else:
+        dynamic_thresh_series = pd.Series(base_threshold * np.sqrt(target_horizon), index=df.index)
+        scaled_threshold = float(dynamic_thresh_series.iloc[-1])
 
     future_ret = df['Close'].shift(-target_horizon) / df['Close'] - 1
-    conditions = [future_ret > scaled_threshold, future_ret < -scaled_threshold]
+    conditions = [future_ret > dynamic_thresh_series, future_ret < -dynamic_thresh_series]
     df['Target'] = np.select(conditions, [1, -1], default=0)
     
-    df_full_live = df.dropna(subset=['MA_Slow', 'RSI', 'BB_Width', 'MACD', 'ATR']).copy()
+    df_full_live = df.dropna(subset=['MA_Slow', 'RSI', 'BB_Width', 'MACD', 'ATR', 'Vol_Regime']).copy()
     df_train_able = df_full_live.iloc[:-target_horizon].copy()
     
     return df_train_able, df_full_live, scaled_threshold
@@ -390,11 +421,14 @@ if page != "📖 À propos":
         horizon, 
         tf_config["thresh"],
         tf_config["ma_fast"],
-        tf_config["ma_slow"]
+        tf_config["ma_slow"],
+        use_atr=use_atr_dynamic,
+        k_atr=atr_k
     )
 
     feature_cols = [
         'Returns', 'Dist_MA_Fast', 'Dist_MA_Slow', 'RSI', 'BB_Width', 'BB_Pos', 'MACD', 'ATR', 'OBV',
+        'Ret_Vol_Norm', 'MACD_Vol_Norm', 'Trend_Spread_Norm', 'Vol_Regime',
         'Fed_Rate', 'Yield_10Y', 'Yield_Spread', 'VIX_Level', 'VIX_Momentum', 'CPI_YoY', 'PPI_YoY', 'Core_PCE', 'NFP_Change'
     ]
 
@@ -405,8 +439,15 @@ if page != "📖 À propos":
     X_train, X_test = X.iloc[:split_idx], X.iloc[split_idx:]
     y_train, y_test = y.iloc[:split_idx], y.iloc[split_idx:]
 
+    base_hgb = HistGradientBoostingClassifier(random_state=42, max_iter=120, learning_rate=0.05)
+    if use_calibrated_probs and len(X_train) >= 120:
+        tscv = TimeSeriesSplit(n_splits=3)
+        primary_estimator = CalibratedClassifierCV(estimator=base_hgb, method="sigmoid", cv=tscv)
+    else:
+        primary_estimator = base_hgb
+
     models = {
-        "HistGradientBoosting (Principal)": HistGradientBoostingClassifier(random_state=42, max_iter=120, learning_rate=0.05),
+        "HistGradientBoosting (Principal)": primary_estimator,
         "Random Forest Classifier": RandomForestClassifier(n_estimators=150, max_depth=8, random_state=42),
         "Régression Logistique (Baseline)": make_pipeline(StandardScaler(), LogisticRegression(max_iter=500))
     }
@@ -454,12 +495,57 @@ if page == "📊 Terminal d'Analyse Live":
     latest_probs = primary_model.predict_proba(latest_X)[0]
     prob_map = {cls: p for cls, p in zip(primary_model.classes_, latest_probs)}
     
-    p_bull = prob_map.get(1, 0.0) * 100
-    p_neut = prob_map.get(0, 0.0) * 100
-    p_bear = prob_map.get(-1, 0.0) * 100
+    prob_bull_raw = prob_map.get(1, 0.0)
+    prob_neut_raw = prob_map.get(0, 0.0)
+    prob_bear_raw = prob_map.get(-1, 0.0)
+
+    p_bull = prob_bull_raw * 100
+    p_neut = prob_neut_raw * 100
+    p_bear = prob_bear_raw * 100
+
+    # --- LOGIQUE DE DÉCISION À HAUTE CONFIANCE SUR LES 3 MODALITÉS ---
+    probs_dict = {
+        "Haussier (+1)": prob_bull_raw,
+        "Neutre (0)": prob_neut_raw,
+        "Baissier (-1)": prob_bear_raw,
+    }
+    sorted_modalites = sorted(probs_dict.items(), key=lambda x: x[1], reverse=True)
+    top_label, top_prob = sorted_modalites[0]
+    second_prob = sorted_modalites[1][1]
+
+    vol_regime_now = float(current_candle['Vol_Regime'].iloc[-1])
+    bb_width_now = float(current_candle['BB_Width'].iloc[-1])
+    bb_width_median = float(data_full_live['BB_Width'].tail(100).median())
+
+    if top_label == "Neutre (0)":
+        low_vol_context = (vol_regime_now <= 1.15) or (bb_width_now <= bb_width_median * 1.10)
+        high_confidence = (top_prob >= conf_threshold) and ((top_prob - second_prob) >= margin_threshold) and low_vol_context
+    else:
+        high_confidence = (top_prob >= conf_threshold) and ((top_prob - second_prob) >= margin_threshold)
+
+    if high_confidence:
+        verdict_signal = f"HAUTE CONFIANCE : {top_label} ({top_prob*100:.1f}% | Écart +{(top_prob - second_prob)*100:.1f}%)"
+        verdict_color = "#10b981" if "Haussier" in top_label else ("#ef4444" if "Baissier" in top_label else "#f59e0b")
+    else:
+        verdict_signal = f"SIGNAL FILTRÉ / ABSTENTION — Dominant : {top_label} ({top_prob*100:.1f}%, Écart {(top_prob - second_prob)*100:.1f}%)"
+        verdict_color = "#38bdf8"
 
     st.markdown(f"# 📈 {asset_name} <span style='font-size:1rem; color:#38bdf8;'>({ticker} • {tf_label})</span>", unsafe_allow_html=True)
     st.caption(f"Dernière bougie réelle : **{current_time.strftime('%Y-%m-%d %H:%M')}** (Prix : **{current_price:.4f}**) ➔ Projection cible vers : **{target_future_time.strftime('%Y-%m-%d %H:%M')}** (+{horizon} bougies)")
+
+    st.markdown(f"""
+    <div class="verdict-box" style="border-left-color: {verdict_color};">
+        <div style="font-size: 0.78rem; text-transform: uppercase; letter-spacing: 1px; color: #94a3b8; font-weight: 700;">
+            Verdict Quantitatif &amp; Filtre de Conviction (Seuil {conf_threshold*100:.0f}% • Marge {margin_threshold*100:.0f}%)
+        </div>
+        <div style="font-size: 1.12rem; font-weight: 800; color: {verdict_color}; margin-top: 4px;">
+            {verdict_signal}
+        </div>
+        <div style="font-size: 0.8rem; color: #64748b; margin-top: 4px;">
+            Régime Volatilité (ATR/Moy) : <b>{vol_regime_now:.2f}x</b> &bull; Seuil actif : <b>±{active_thresh*100:.2f}%</b> ({'ATR Dynamique' if use_atr_dynamic else 'Fixe'}) &bull; Calibration : <b>{'Active (Sigmoid)' if use_calibrated_probs else 'Brute'}</b>
+        </div>
+    </div>
+    """, unsafe_allow_html=True)
 
     st.markdown(f'<div class="section-header">🎯 Matrice de Probabilités Futures (De maintenant jusqu\'à +{horizon} bougie(s))</div>', unsafe_allow_html=True)
     
@@ -710,6 +796,42 @@ elif page == "🔐 Audit & Modèles (Sécurisé)":
             )
             st.plotly_chart(fig_comp, use_container_width=True)
 
+        # --- VALIDATION WALK-FORWARD TEMPORELLE (FENÊTRES GLISSANTES) ---
+        st.markdown('<div class="section-header">🔄 Validation Walk-Forward Temporelle (Multi-Régimes)</div>', unsafe_allow_html=True)
+        wf_tscv = TimeSeriesSplit(n_splits=4)
+        wf_rows = []
+        for fold_idx, (tr_i, te_i) in enumerate(wf_tscv.split(X), start=1):
+            if len(tr_i) < 50 or len(te_i) < 10:
+                continue
+            wf_clf = HistGradientBoostingClassifier(random_state=42, max_iter=100, learning_rate=0.05)
+            wf_clf.fit(X.iloc[tr_i], y.iloc[tr_i])
+            wf_preds = wf_clf.predict(X.iloc[te_i])
+            wf_probs = wf_clf.predict_proba(X.iloc[te_i])
+            wf_full = np.zeros((len(te_i), 3))
+            for idx_cls, cls_val in enumerate(wf_clf.classes_):
+                wf_full[:, {-1: 0, 0: 1, 1: 2}[cls_val]] = wf_probs[:, idx_cls]
+            wf_acc = accuracy_score(y.iloc[te_i], wf_preds)
+            wf_ll = log_loss(y.iloc[te_i], wf_full, labels=[-1, 0, 1])
+
+            # Taux de précision sur signaux Haute Confiance uniquement
+            max_p = np.max(wf_full, axis=1)
+            part_p = np.partition(wf_full, -2, axis=1)
+            margin_p = part_p[:, -1] - part_p[:, -2]
+            hc_mask = (max_p >= conf_threshold) & (margin_p >= margin_threshold)
+            hc_acc = accuracy_score(y.iloc[te_i][hc_mask], wf_preds[hc_mask]) if np.any(hc_mask) else np.nan
+            hc_cov = float(np.mean(hc_mask)) * 100.0
+
+            wf_rows.append({
+                "Bloc Temporel": f"Fenêtre #{fold_idx}",
+                "Périodes Test": len(te_i),
+                "Accuracy Globale": f"{wf_acc*100:.2f}%",
+                "Log-Loss": f"{wf_ll:.4f}",
+                "Couverture Haute Confiance": f"{hc_cov:.1f}%",
+                "Précision Haute Confiance": f"{hc_acc*100:.2f}%" if not np.isnan(hc_acc) else "N/A (Filtré)"
+            })
+        if wf_rows:
+            st.dataframe(pd.DataFrame(wf_rows), use_container_width=True, hide_index=True)
+
         st.markdown('<div class="section-header">📈 Courbe ROC (Receiver Operating Characteristic) - Meilleur Modèle</div>', unsafe_allow_html=True)
         
         best_clf = primary_model
@@ -750,10 +872,14 @@ elif page == "🔐 Audit & Modèles (Sécurisé)":
 
         st.markdown('<div class="section-header">🧠 Poids des Facteurs : Technique vs Fondamental</div>', unsafe_allow_html=True)
         rf_model = trained_models["Random Forest Classifier"]
+        tech_features = [
+            'Returns', 'Dist_MA_Fast', 'Dist_MA_Slow', 'RSI', 'BB_Width', 'BB_Pos', 'MACD', 'ATR', 'OBV',
+            'Ret_Vol_Norm', 'MACD_Vol_Norm', 'Trend_Spread_Norm', 'Vol_Regime'
+        ]
         importances = pd.DataFrame({
             "Variable": feature_cols,
             "Importance": rf_model.feature_importances_,
-            "Famille": ["Technique" if f in ['Returns', 'Dist_MA_Fast', 'Dist_MA_Slow', 'RSI', 'BB_Width', 'BB_Pos', 'MACD', 'ATR', 'OBV'] else "Fondamental (Macro)" for f in feature_cols]
+            "Famille": ["Technique / Régime" if f in tech_features else "Fondamental (Macro)" for f in feature_cols]
         }).sort_values("Importance", ascending=True)
 
         fig_imp = go.Figure(go.Bar(
@@ -769,7 +895,7 @@ elif page == "🔐 Audit & Modèles (Sécurisé)":
             template="plotly_dark",
             paper_bgcolor="#111827",
             plot_bgcolor="#111827",
-            height=420,
+            height=460,
             margin=dict(l=20, r=20, t=40, b=20)
         )
         st.plotly_chart(fig_imp, use_container_width=True)
@@ -807,7 +933,7 @@ elif page == "📖 À propos":
     st.markdown('<div class="section-header">📊 Dictionnaire des Variables & Modélisation Prédictive</div>', unsafe_allow_html=True)
     st.markdown("<p style='color: #94a3b8; font-size: 0.95rem;'>Voici le détail synthétique des variables techniques et macroéconomiques injectées dans le moteur d'IA pour piloter les prévisions :</p>", unsafe_allow_html=True)
 
-    tab_tech, tab_macro = st.tabs(["📈 Variables Techniques (Momentum, Volatilité & Volume)", "🌍 Variables Fondamentales & Macroéconomiques"])
+    tab_tech, tab_macro = st.tabs(["📈 Variables Techniques (Momentum, Volatilité & Régime)", "🌍 Variables Fondamentales & Macroéconomiques"])
 
     with tab_tech:
         st.markdown("""
@@ -818,6 +944,7 @@ elif page == "📖 À propos":
         * **MACD (Moving Average Convergence Divergence) :** Indicateur de suivi de tendance basé sur les EMA pour capter l'accélération du momentum.
         * **ATR (Average True Range) :** Mesure la volatilité réelle de l'actif en tenant compte des gaps pour adapter dynamiquement l'amplitude des seuils de prédiction.
         * **OBV (On-Balance Volume) :** Indicateur basé sur le volume cumulé pour anticiper les retournements de prix selon la pression acheteuse/vendeuse.
+        * **Variables d'Interaction & Régime (`Ret_Vol_Norm`, `MACD_Vol_Norm`, `Trend_Spread_Norm`, `Vol_Regime`) :** Normalisent le rendement, le MACD et l'écart des moyennes par la volatilité courante (ATR) et détectent les changements de régime de volatilité.
         """)
 
     with tab_macro:
