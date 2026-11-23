@@ -269,7 +269,7 @@ with st.sidebar:
         tf_label = st.selectbox("Unité de Temps (Timeframe)", list(TIMEFRAMES.keys()), index=0)
         tf_config = TIMEFRAMES[tf_label]
         
-        horizon = st.slider("Horizon de prédiction futur (bougies)", min_value=1, max_value=10, value=1)
+        horizon = st.slider("Horizon de prédiction futur (bougies)", min_value=1, max_value=100, value=20, step=1)
 
         st.markdown("---")
         st.markdown("### 🎯 Calibration & Haute Confiance")
@@ -410,7 +410,7 @@ if page != "📖 À propos":
         )
         raw_macro = fetch_macro_data()
 
-    min_required_bars = 25 if tf_config["ma_slow"] <= 10 else 70
+    min_required_bars = max(25 if tf_config["ma_slow"] <= 10 else 70, horizon + 30)
     if raw_price.empty or len(raw_price) < min_required_bars:
         st.error(f"⚠️ Historique insuffisant ({len(raw_price)} bougies) pour cet actif sur l'unité {tf_label}.")
         st.stop()
@@ -481,7 +481,12 @@ if page != "📖 À propos":
 
     df_audit = pd.DataFrame(results_audit)
     primary_model = trained_models["HistGradientBoosting (Principal)"]
-
+if len(data_train_able) < 40:
+    st.warning(
+        f"⚠️ Horizon de +{horizon} bougies trop grand pour l'historique disponible ({len(data_train_able)} lignes exploitables). "
+        f"Réduisez l'horizon ou choisissez un timeframe avec plus d'historique."
+    )
+    st.stop()
 # ==============================================================================
 # PAGE 1 : TERMINAL D'ANALYSE LIVE
 # ==============================================================================
